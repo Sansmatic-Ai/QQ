@@ -1,0 +1,388 @@
+name: Compare 3 Local LLMs (Parallel)
+
+on:
+  workflow_dispatch:
+    inputs:
+      task_override:
+        description: "Optional: paste a task here (leave empty to use task.txt)"
+        required: false
+        type: string
+        default: ""
+      ctx_size:
+        description: "Context window size (keep 4096 for safe RAM usage with Qwen3-30B-A3B)"
+        required: false
+        type: choice
+        options:
+          - "2048"
+          - "4096"
+          - "8192"
+        default: "4096"
+      max_tokens:
+        description: "Max output tokens per model"
+        required: false
+        type: choice
+        options:
+          - "1024"
+          - "2048"
+          - "3072"
+          - "4096"
+          - "6144"
+        default: "3072"
+      temperature:
+        description: "Sampling temperature (0.2 = strict code, 0.6 = balanced)"
+        required: false
+        type: string
+        default: "0.6"
+      qwen3_reasoning:
+        description: "Qwen3-30B-A3B thinking mode"
+        required: false
+        type: choice
+        options:
+          - "on"
+          - "off"
+        default: "on"
+      save_to_repo:
+        description: "Commit results into results/ folder in this repo"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: llm-compare-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  LLAMA_CPP_TAG: "b13721"
+  LLAMA_CPP_ASSET: "llama-b13721-bin-ubuntu-x64.tar.gz"
+
+jobs:
+  run-models:
+    name: ${{ matrix.model.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        model:
+          - id: "qwen2.5-coder-7b-q4_k_m"
+            name: "Qwen2.5-Coder-7B (Q4_K_M)"
+            repo: "bartowski/Qwen2.5-Coder-7B-Instruct-GGUF"
+            file: "Qwen2.5-Coder-7B-Instruct-Q4_K_M.gguf"
+            size_gb: "4.68"
+            is_qwen3: false
+          - id: "qwen2.5-coder-14b-q4_k_m"
+            name: "Qwen2.5-Coder-14B (Q4_K_M)"
+            repo: "bartowski/Qwen2.5-Coder-14B-Instruct-GGUF"
+            file: "Qwen2.5-Coder-14B-Instruct-Q4_K_M.gguf"
+            size_gb: "8.99"
+            is_qwen3: false
+          - id: "qwen3-30b-a3b-q2_k"
+            name: "Qwen3-30B-A3B (Q2_K)"
+            repo: "bartowski/Qwen_Qwen3-30B-A3B-GGUF"
+            file: "Qwen_Qwen3-30B-A3B-Q2_K.gguf"
+            size_gb: "10.91"
+            is_qwen3: true
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free disk space (remove unused pre-installed software)
+        run: |
+          echo "=== Disk BEFORE cleanup ==="
+          df -h /
+          echo "=== System RAM & CPU ==="
+          free -h
+          nproc
+          echo "=== Removing unused toolchains ==="
+          sudo rm -rf /usr/share/dotnet \
+                      /usr/local/lib/android \
+                      /opt/ghc \
+                      /usr/local/.ghcup \
+                      /opt/hostedtoolcache/CodeQL \
+                      /usr/share/swift \
+                      /usr/local/share/boost \
+                      /usr/local/julia* \
+                      /usr/local/aws-cli \
+                      /usr/local/share/chromium \
+                      /usr/local/lib/node_modules \
+                      /usr/lib/jvm \
+                      /opt/az \
+                      /usr/local/share/powershell \
+                      /opt/microsoft \
+                      /var/cache/apt/archives/* || true
+          docker image prune --all --force >/dev/null 2>&1 || true
+          sudo apt-get clean >/dev/null 2>&1 || true
+          echo "=== Disk AFTER cleanup ==="
+          df -h /
+
+      - name: Cache llama.cpp runner binary
+        id: cache-llama
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/llama-bin
+          key: llama-cpp-${{ env.LLAMA_CPP_TAG }}-ubuntu-x64
+
+      - name: Download llama.cpp prebuilt binary
+        if: steps.cache-llama.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "${{ runner.temp }}/llama-bin"
+          curl -fSL --retry 5 --retry-delay 5 \
+            "https://github.com/ggml-org/llama.cpp/releases/download/${{ env.LLAMA_CPP_TAG }}/${{ env.LLAMA_CPP_ASSET }}" \
+            -o "${{ runner.temp }}/llama.tar.gz"
+          tar -xzf "${{ runner.temp }}/llama.tar.gz" -C "${{ runner.temp }}/llama-bin" --strip-components=1
+          rm -f "${{ runner.temp }}/llama.tar.gz"
+          ls -lh "${{ runner.temp }}/llama-bin/llama-cli"
+
+      - name: Install aria2 for fast model download
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq aria2
+
+      - name: Download model (${{ matrix.model.size_gb }} GB)
+        run: |
+          mkdir -p "${{ runner.temp }}/models"
+          MODEL_URL="https://huggingface.co/${{ matrix.model.repo }}/resolve/main/${{ matrix.model.file }}"
+          echo "Downloading ${{ matrix.model.file }} (~${{ matrix.model.size_gb }} GB)..."
+          START_DL=$(date +%s)
+          aria2c -x 8 -s 8 -k 16M --file-allocation=none --max-tries=5 --retry-wait=5 \
+            --dir="${{ runner.temp }}/models" \
+            --out="${{ matrix.model.file }}" \
+            "$MODEL_URL"
+          END_DL=$(date +%s)
+          echo "Download finished in $((END_DL - START_DL))s"
+          ls -lh "${{ runner.temp }}/models/${{ matrix.model.file }}"
+          echo "DOWNLOAD_SECONDS=$((END_DL - START_DL))" >> "$GITHUB_ENV"
+          echo "=== Disk after model download ==="
+          df -h /
+
+      - name: Prepare task prompt
+        env:
+          TASK_OVERRIDE: ${{ inputs.task_override }}
+        run: |
+          mkdir -p "run_output/${{ matrix.model.id }}"
+          if [ -n "$TASK_OVERRIDE" ]; then
+            printf "%s\n" "$TASK_OVERRIDE" > "run_output/task_used.txt"
+          elif [ -f "task.txt" ] && [ -s "task.txt" ]; then
+            cp "task.txt" "run_output/task_used.txt"
+          else
+            echo "ERROR: No task provided. Edit task.txt or fill in task_override when running." >&2
+            exit 1
+          fi
+          echo "=== Task prompt (first 20 lines) ==="
+          head -n 20 "run_output/task_used.txt"
+
+      - name: Run ${{ matrix.model.name }}
+        id: run_llm
+        continue-on-error: true
+        env:
+          CTX_SIZE: ${{ inputs.ctx_size || '4096' }}
+          MAX_TOKENS: ${{ inputs.max_tokens || '3072' }}
+          TEMP: ${{ inputs.temperature || '0.6' }}
+          IS_QWEN3: ${{ matrix.model.is_qwen3 }}
+          QWEN3_REASONING: ${{ inputs.qwen3_reasoning || 'on' }}
+        run: |
+          set -o pipefail
+          OUT_DIR="run_output/${{ matrix.model.id }}"
+          MODEL_PATH="${{ runner.temp }}/models/${{ matrix.model.file }}"
+          LLAMA_DIR="${{ runner.temp }}/llama-bin"
+          THREADS=$(nproc)
+
+          REASONING_ARGS=()
+          if [ "$IS_QWEN3" = "true" ]; then
+            REASONING_ARGS=(--reasoning "$QWEN3_REASONING")
+          fi
+
+          SYS_PROMPT="You are a senior software engineer. Think carefully, be thorough, and provide complete, clean, working solutions without placeholders or shortcuts."
+
+          echo "Starting inference: model=${{ matrix.model.id }}, threads=$THREADS, ctx=$CTX_SIZE, max_tokens=$MAX_TOKENS, temp=$TEMP"
+          START_RUN=$(date +%s)
+
+          export LD_LIBRARY_PATH="${LLAMA_DIR}:${LD_LIBRARY_PATH:-}"
+
+          # Record memory snapshot in background every 60s
+          (
+            while true; do
+              echo "[$(date -u +%H:%M:%S)] $(free -m | awk '/Mem:/ {print "RAM used: "$3"MB / "$2"MB (avail: "$7"MB)"}')" >> "$OUT_DIR/memory.log"
+              sleep 60
+            done
+          ) &
+          MEM_PID=$!
+
+          set +e
+          "$LLAMA_DIR/llama-cli" \
+            -m "$MODEL_PATH" \
+            -sys "$SYS_PROMPT" \
+            -f "run_output/task_used.txt" \
+            -st \
+            --simple-io \
+            --no-display-prompt \
+            --no-warmup \
+            -t "$THREADS" \
+            -tb "$THREADS" \
+            -c "$CTX_SIZE" \
+            -n "$MAX_TOKENS" \
+            -ctk q8_0 \
+            -ctv q8_0 \
+            --temp "$TEMP" \
+            --top-p 0.95 \
+            "${REASONING_ARGS[@]}" \
+            </dev/null \
+            > "$OUT_DIR/response.md" \
+            2> "$OUT_DIR/perf.log"
+          EXIT_CODE=$?
+          set -e
+
+          kill "$MEM_PID" 2>/dev/null || true
+          END_RUN=$(date +%s)
+          ELAPSED=$((END_RUN - START_RUN))
+          WORD_COUNT=$(wc -w < "$OUT_DIR/response.md" | tr -d ' ')
+          BYTE_COUNT=$(wc -c < "$OUT_DIR/response.md" | tr -d ' ')
+
+          cat > "$OUT_DIR/meta.json" <<META
+          {
+            "id": "${{ matrix.model.id }}",
+            "name": "${{ matrix.model.name }}",
+            "size_gb": "${{ matrix.model.size_gb }}",
+            "download_seconds": ${DOWNLOAD_SECONDS:-0},
+            "inference_seconds": $ELAPSED,
+            "exit_code": $EXIT_CODE,
+            "word_count": $WORD_COUNT,
+            "byte_count": $BYTE_COUNT,
+            "ctx_size": "$CTX_SIZE",
+            "max_tokens": "$MAX_TOKENS",
+            "temperature": "$TEMP",
+            "qwen3_reasoning": "$QWEN3_REASONING"
+          }
+          META
+
+          echo "=== Inference finished: exit_code=$EXIT_CODE elapsed=${ELAPSED}s words=$WORD_COUNT ==="
+          echo "=== Last 25 lines of perf.log ==="
+          tail -n 25 "$OUT_DIR/perf.log" || true
+          echo "=== Peak RAM log ==="
+          tail -n 10 "$OUT_DIR/memory.log" || true
+
+          if [ "$EXIT_CODE" -ne 0 ]; then
+            echo "Model exited with code $EXIT_CODE" >&2
+            exit "$EXIT_CODE"
+          fi
+
+      - name: Upload model result artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: result-${{ matrix.model.id }}
+          path: run_output/
+          retention-days: 30
+          if-no-files-found: warn
+
+  compare:
+    name: Build Side-by-Side Comparison
+    runs-on: ubuntu-latest
+    needs: run-models
+    if: always()
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all model artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: result-*
+          path: collected_artifacts
+          merge-multiple: true
+
+      - name: Generate comparison report
+        env:
+          SAVE_TO_REPO: ${{ inputs.save_to_repo }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import json, os, shutil, datetime
+
+          run_id = os.environ["RUN_ID"]
+          run_url = os.environ["RUN_URL"]
+          timestamp = datetime.datetime.utcnow().strftime("%Y-%m-%d_%H-%M-UTC")
+          out_dir = f"results/{timestamp}_run-{run_id}"
+          os.makedirs(out_dir, exist_ok=True)
+
+          task_src = "collected_artifacts/task_used.txt"
+          if os.path.exists(task_src):
+              shutil.copy(task_src, os.path.join(out_dir, "task.txt"))
+
+          model_order = [
+              "qwen2.5-coder-7b-q4_k_m",
+              "qwen2.5-coder-14b-q4_k_m",
+              "qwen3-30b-a3b-q2_k",
+          ]
+
+          rows = []
+          summary_lines = [
+              f"# Parallel LLM Comparison — `{timestamp}`",
+              "",
+              f"- **Workflow Run:** {run_url}",
+              f"- **Results Folder:** `{out_dir}/`",
+              "",
+              "| Model | Status | Download | Inference Time | Words | Output File |",
+              "|---|---|---|---|---|---|",
+          ]
+
+          for mid in model_order:
+              mdir = os.path.join("collected_artifacts", mid)
+              meta_path = os.path.join(mdir, "meta.json")
+              resp_path = os.path.join(mdir, "response.md")
+              perf_path = os.path.join(mdir, "perf.log")
+              mem_path = os.path.join(mdir, "memory.log")
+
+              if os.path.exists(resp_path):
+                  shutil.copy(resp_path, os.path.join(out_dir, f"{mid}.md"))
+              if os.path.exists(perf_path):
+                  shutil.copy(perf_path, os.path.join(out_dir, f"{mid}.perf.log"))
+              if os.path.exists(mem_path):
+                  shutil.copy(mem_path, os.path.join(out_dir, f"{mid}.memory.log"))
+
+              if os.path.exists(meta_path):
+                  with open(meta_path) as f:
+                      m = json.load(f)
+                  mins, secs = divmod(int(m["inference_seconds"]), 60)
+                  status = "OK" if int(m["exit_code"]) == 0 else f"FAILED (code {m['exit_code']})"
+                  summary_lines.append(
+                      f"| {m['name']} | {status} | {m['download_seconds']}s | {mins}m {secs}s | {m['word_count']} | `{mid}.md` |"
+                  )
+              else:
+                  summary_lines.append(f"| `{mid}` | NO OUTPUT (crash/timeout/OOM) | - | - | - | - |")
+
+          if os.path.exists(task_src):
+              with open(task_src) as f:
+                  task_text = f.read().strip()
+              summary_lines += ["", "## Task Prompt", "", "```text", task_text[:4000], "```"]
+
+          report = "\n".join(summary_lines) + "\n"
+          with open(os.path.join(out_dir, "SUMMARY.md"), "w") as f:
+              f.write(report)
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write(report)
+
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              f.write(f"RESULTS_DIR={out_dir}\n")
+              f.write(f"RUN_TIMESTAMP={timestamp}\n")
+          PY
+
+      - name: Commit results to repository
+        if: inputs.save_to_repo == true
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$RESULTS_DIR"
+          if git diff --staged --quiet; then
+            echo "No new result files to commit."
+            exit 0
+          fi
+          git commit -m "results: add parallel LLM comparison ($RUN_TIMESTAMP)"
+          git push origin HEAD:main
