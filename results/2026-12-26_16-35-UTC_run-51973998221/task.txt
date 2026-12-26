@@ -1,0 +1,15 @@
+Design and write a complete, production-ready Python command-line task manager called `taskflow`.
+
+Requirements:
+1. Store tasks in a local SQLite database (`tasks.db`) with proper schema, indexes, and safe parameterized queries.
+2. Commands:
+   - `add "title" --priority low|medium|high --due YYYY-MM-DD --tags a,b`
+   - `list --status todo|done|all --priority ... --tag ... --sort due|priority|created`
+   - `done <id>` and `reopen <id>`
+   - `delete <id>`
+   - `edit <id> --title ... --priority ... --due ... --tags ...`
+   - `stats` (show completion rate, overdue count, breakdown by priority and tag)
+   - `export --format json|csv --out file`
+3. Include full input validation, clear error messages, and non-zero exit codes on invalid input.
+4. Use only Python standard library modules.
+5. Output the complete code in a single clean file `taskflow.py`, followed by a brief usage section and 3 example pytest-style unit tests.
